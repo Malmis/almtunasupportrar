@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Almtuna Supporterförening – Medlemsregister</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+    h1 { font-size: 1.5rem; }
+    h2 { font-size: 1.15rem; margin-top: 2rem; }
+    .hidden { display: none !important; }
+    input, button { font: inherit; padding: .5rem; margin: .25rem 0; }
+    input { width: 100%; box-sizing: border-box; }
+    button { cursor: pointer; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .5rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: .75rem; font-size: .95rem; }
+    th, td { border-bottom: 1px solid #ddd; text-align: left; padding: .5rem; vertical-align: top; }
+    .msg { color: #555; min-height: 1.2em; }
+    .error { color: #b00020; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .5rem; }
+  </style>
+</head>
+<body>
+
+<h1>Almtuna Supporterförening – Medlemsregister</h1>
+
+<!-- Inloggning -->
+<section id="login-section" class="hidden">
+  <p>Logga in med din e-postadress. Du får en inloggningslänk via e-post.</p>
+  <form id="login-form">
+    <input type="email" id="login-email" placeholder="E-postadress" required>
+    <button type="submit">Skicka inloggningslänk</button>
+  </form>
+  <p id="login-msg" class="msg"></p>
+</section>
+
+<!-- Administrationsvy -->
+<section id="admin-section" class="hidden">
+  <div class="topbar">
+    <span>Inloggad som <strong id="user-email"></strong></span>
+    <button id="logout-btn" type="button">Logga ut</button>
+  </div>
+
+  <p id="no-access" class="error hidden">Du har inte behörighet att se medlemsregistret.</p>
+
+  <div id="app" class="hidden">
+    <h2>Lägg till medlem</h2>
+    <form id="member-form">
+      <div class="row">
+        <input name="first_name" placeholder="Förnamn *" required>
+        <input name="last_name" placeholder="Efternamn *" required>
+        <input name="mobile_phone" type="tel" placeholder="Mobiltelefon">
+        <input name="email" type="email" placeholder="E-postadress">
+        <input name="birth_year" type="number" min="1900" placeholder="Födelseår">
+      </div>
+      <button type="submit">Spara medlem</button>
+    </form>
+    <p id="form-msg" class="msg"></p>
+
+    <h2>Medlemmar (<span id="count">0</span>)</h2>
+    <input id="search" placeholder="Sök på namn eller e-post">
+
+    <table>
+      <thead>
+        <tr>
+          <th>Förnamn</th>
+          <th>Efternamn</th>
+          <th>Mobiltelefon</th>
+          <th>E-postadress</th>
+          <th>Födelseår</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="members-body"></tbody>
+    </table>
+  </div>
+</section>
+
+<script type="module">
+  import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+
+  // ==== FYLL I HÄR ====
+  const SUPABASE_URL = 'https://lhaiutcnbzplfwubmaxt.supabase.co';
+  const SUPABASE_ANON_KEY = 'sb_publishable_054AAZ_TEfipWZ9NGzV6Xw_VtZIf0pD';
+  // ====================
+
+  const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  const $ = (id) => document.getElementById(id);
+  let members = [];
+
+  const escapeHtml = (value) =>
+    String(value ?? '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+
+  // Födelseår får inte vara i framtiden
+  $('member-form').elements.birth_year.max = new Date().getFullYear();
+
+  // ---------- Inloggning ----------
+
+  $('login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = $('login-email').value.trim();
+
+    await supabase.auth.signInWithOtp({
+      email,
+      options: {
+        shouldCreateUser: false,
+        emailRedirectTo: window.location.href.split('#')[0]
+      }
+    });
+
+    // Samma svar oavsett om adressen finns, så att man inte kan gissa vilka som är medlemmar
+    $('login-msg').classList.remove('error');
+    $('login-msg').textContent = 'Om adressen är registrerad har du fått en inloggningslänk.';
+  });
+
+  $('logout-btn').addEventListener('click', async () => {
+    await supabase.auth.signOut();
+  });
+
+  // ---------- Sessionshantering ----------
+
+  async function render(session) {
+    if (!session) {
+      $('login-section').classList.remove('hidden');
+      $('admin-section').classList.add('hidden');
+      return;
+    }
+
+    $('login-section').classList.add('hidden');
+    $('admin-section').classList.remove('hidden');
+    $('user-email').textContent = session.user.email;
+
+    const { data: isAdmin, error } = await supabase.rpc('is_admin');
+    if (error || !isAdmin) {
+      $('no-access').classList.remove('hidden');
+      $('app').classList.add('hidden');
+      return;
+    }
+
+    $('no-access').classList.add('hidden');
+    $('app').classList.remove('hidden');
+    await loadMembers();
+  }
+
+  // ---------- Medlemmar ----------
+
+  async function loadMembers() {
+    const { data, error } = await supabase
+      .from('members')
+      .select('*')
+      .order('last_name', { ascending: true })
+      .order('first_name', { ascending: true });
+
+    if (error) {
+      alert('Kunde inte hämta medlemmar: ' + error.message);
+      return;
+    }
+    members = data;
+    renderTable();
+  }
+
+  function renderTable() {
+    const q = $('search').value.trim().toLowerCase();
+    const rows = members.filter((m) =>
+      `${m.first_name} ${m.last_name} ${m.email ?? ''}`.toLowerCase().includes(q)
+    );
+
+    $('count').textContent = members.length;
+    $('members-body').innerHTML = rows.map((m) => `
+      <tr>
+        <td>${escapeHtml(m.first_name)}</td>
+        <td>${escapeHtml(m.last_name)}</td>
+        <td>${escapeHtml(m.mobile_phone)}</td>
+        <td>${escapeHtml(m.email)}</td>
+        <td>${escapeHtml(m.birth_year)}</td>
+        <td><button type="button" class="delete-btn" data-id="${escapeHtml(m.id)}">Ta bort</button></td>
+      </tr>
+    `).join('');
+  }
+
+  $('search').addEventListener('input', renderTable);
+
+  $('member-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const raw = Object.fromEntries(new FormData(form).entries());
+
+    // Tomma fält skickas som null
+    const row = {
+      first_name: raw.first_name.trim(),
+      last_name: raw.last_name.trim(),
+      mobile_phone: raw.mobile_phone.trim() || null,
+      email: raw.email.trim() || null,
+      birth_year: raw.birth_year.trim() ? Number(raw.birth_year) : null
+    };
+
+    const { error } = await supabase.from('members').insert(row);
+    if (error) {
+      $('form-msg').classList.add('error');
+      $('form-msg').textContent = 'Fel: ' + error.message;
+      return;
+    }
+
+    form.reset();
+    $('form-msg').classList.remove('error');
+    $('form-msg').textContent = 'Medlemmen är sparad.';
+    await loadMembers();
+  });
+
+  $('members-body').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.delete-btn');
+    if (!btn) return;
+
+    const member = members.find((m) => m.id === btn.dataset.id);
+    const name = member ? `${member.first_name} ${member.last_name}` : 'medlemmen';
+    if (!confirm(`Ta bort ${name} från registret?`)) return;
+
+    const { error } = await supabase.from('members').delete().eq('id', btn.dataset.id);
+    if (error) {
+      alert('Kunde inte ta bort: ' + error.message);
+      return;
+    }
+    await loadMembers();
+  });
+
+  // ---------- Start ----------
+
+  const { data: { session } } = await supabase.auth.getSession();
+  await render(session);
+
+  supabase.auth.onAuthStateChange((_event, session) => {
+    render(session);
+  });
+</script>
+</body>
+</html>
